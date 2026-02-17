@@ -1,7 +1,7 @@
 """
 Scraper para EPEN - Ente Provincial de Energia del Neuquen
 Consulta de deuda por numero de Suministro/Contrato.
-Resuelve el CAPTCHA automaticamente con OCR (ddddocr).
+Resuelve el CAPTCHA automaticamente via CapSolver.
 
 Uso:
     python epen_scraper.py                   (headless, automatico)
@@ -15,27 +15,38 @@ import re
 import json
 import csv
 import sys
+import os
+import base64
+import requests
 from datetime import datetime
 from dataclasses import dataclass, field, asdict
-from typing import List
+from typing import List, Optional
 from pathlib import Path
 
+from dotenv import load_dotenv
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.chrome.options import Options
 from selenium.common.exceptions import TimeoutException, NoSuchElementException
-import ddddocr
 
 # ============================================================
 # CONFIGURACION
 # ============================================================
+env_path = Path(__file__).parent / '.env'
+load_dotenv(env_path)
+
 URL = "https://servicios.epen.gov.ar/index.php?menu=deuda"
 SUMINISTRO = "00120408"
 CONTRATO = "04"
 SUMINISTRO_COMPLETO = f"{SUMINISTRO}/{CONTRATO}"
 MAX_CAPTCHA_INTENTOS = 5
+CAPSOLVER_API_KEY = os.getenv("CAPSOLVER_API_KEY")
+
+if not CAPSOLVER_API_KEY:
+    print("ERROR: Falta CAPSOLVER_API_KEY en archivo .env")
+    sys.exit(1)
 
 # ============================================================
 # MODELOS DE DATOS
@@ -139,14 +150,37 @@ def crear_driver(headless: bool = True) -> webdriver.Chrome:
 
 
 # ============================================================
-# OCR CAPTCHA
+# CAPTCHA VIA CAPSOLVER
 # ============================================================
-def resolver_captcha(driver: webdriver.Chrome, ocr: ddddocr.DdddOcr) -> str:
-    """Captura la imagen del CAPTCHA y la resuelve con OCR"""
+def resolver_captcha(driver: webdriver.Chrome) -> str:
+    """Captura la imagen del CAPTCHA y la resuelve via CapSolver"""
     img_element = driver.find_element(By.ID, 'capt')
     img_png = img_element.screenshot_as_png
-    resultado = ocr.predict(img_png)
-    return resultado.strip().lower()
+    img_b64 = base64.b64encode(img_png).decode('utf-8')
+
+    payload = {
+        "clientKey": CAPSOLVER_API_KEY,
+        "task": {
+            "type": "ImageToTextTask",
+            "body": img_b64,
+            "websiteURL": URL,
+        }
+    }
+
+    try:
+        resp = requests.post("https://api.capsolver.com/createTask", json=payload, timeout=30)
+        data = resp.json()
+
+        if data.get("errorId", 1) != 0:
+            print(f"[{timestamp()}] ERROR CapSolver: {data.get('errorDescription', data)}")
+            return ""
+
+        texto = data.get("solution", {}).get("text", "")
+        return texto.strip().lower()
+
+    except Exception as e:
+        print(f"[{timestamp()}] ERROR conectando a CapSolver: {e}")
+        return ""
 
 
 def recargar_captcha(driver: webdriver.Chrome):
@@ -162,7 +196,7 @@ def recargar_captcha(driver: webdriver.Chrome):
 # ============================================================
 # FORMULARIO CON CAPTCHA AUTOMATICO
 # ============================================================
-def enviar_formulario(driver: webdriver.Chrome, ocr: ddddocr.DdddOcr) -> bool:
+def enviar_formulario(driver: webdriver.Chrome) -> bool:
     """Completa el formulario y resuelve el CAPTCHA automaticamente con reintentos"""
     print(f"[{timestamp()}] Accediendo a EPEN consulta de deuda...")
     driver.get(URL)
@@ -189,8 +223,8 @@ def enviar_formulario(driver: webdriver.Chrome, ocr: ddddocr.DdddOcr) -> bool:
                 except NoSuchElementException:
                     pass
 
-            # Resolver CAPTCHA con OCR
-            captcha_text = resolver_captcha(driver, ocr)
+            # Resolver CAPTCHA con CapSolver
+            captcha_text = resolver_captcha(driver)
             print(f"[{timestamp()}] Intento {intento}/{MAX_CAPTCHA_INTENTOS} - CAPTCHA detectado: '{captcha_text}'")
 
             # Verificar que tenga 4 caracteres
@@ -535,16 +569,11 @@ def main():
         print(f"[{timestamp()}] Suministro/Contrato: {SUMINISTRO_COMPLETO}")
         print(f"[{timestamp()}] Modo: {'headless' if headless else 'visible'}")
 
-    # Inicializar OCR
-    print(f"[{timestamp()}] Cargando motor OCR para CAPTCHA...")
-    ocr = ddddocr.DdddOcr()
-    print(f"[{timestamp()}] OCR listo")
-
     driver = None
     try:
         driver = crear_driver(headless=headless)
 
-        if not enviar_formulario(driver, ocr):
+        if not enviar_formulario(driver):
             print("ERROR: No se pudieron obtener resultados")
             sys.exit(1)
 
